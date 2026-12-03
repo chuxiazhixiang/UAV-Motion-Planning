@@ -1,4 +1,4 @@
-"""在满高圆柱环境的平面可见图上用 A* 搜索最短路。"""
+"""在满高圆柱环境的平面可见图上用椭圆界筛选后搜索最短路。"""
 
 from dataclasses import dataclass
 import heapq
@@ -54,6 +54,8 @@ class PathResult:
     vertices: int
     expanded: int
     visibility_tests: int
+    searched_vertices: int = 0
+    searches: int = 0
 
 
 def _vertices(scene, start, goal, sides, clearance):
@@ -79,7 +81,7 @@ def _search(scene, points, safety, heuristic):
     closed = np.zeros(count, dtype=bool)
     predecessor = np.full(count, -1, dtype=int)
     queue = [(float(to_goal[0]), 0.0, 0)]
-    expanded, tests = 0, 1
+    expanded, tests = 0, 0
     while queue:
         _, cost, index = heapq.heappop(queue)
         if closed[index]:
@@ -108,11 +110,43 @@ def _search(scene, points, safety, heuristic):
         predecessor[indices], distances[indices] = index, costs
         for node, distance in zip(indices, costs):
             heapq.heappush(queue, (float(distance + to_goal[node]), float(distance), int(node)))
-    raise RuntimeError("当前可见图上没有连接起终点的通路。")
+    return None, expanded, tests
 
 
-def plan_path(scene, start, goal, *, sides=24, epsilon=0.20, reserve=0.02, heuristic=True):
-    """返回所选离散图上的最短路及按平面弧长分配的高度。"""
+def _search_with_bound(scene, vertices, safety, heuristic, prune):
+    effort = []
+
+    def run(candidates):
+        path, expanded, tests = _search(scene, candidates, safety, heuristic)
+        effort.append((len(candidates), expanded, tests))
+        return path
+
+    path = None
+    if heuristic and prune:
+        start, goal = vertices[:2]
+        direct = np.linalg.norm(goal - start)
+        lower = np.linalg.norm(vertices - start, axis=1) + np.linalg.norm(vertices - goal, axis=1)
+        radius = scene.radii.max() + safety
+        for width in (2.0 * radius, 4.0 * radius):
+            budget = math.hypot(direct, 2.0 * width)
+            path = run(vertices[lower <= budget + 1e-9])
+            if path is None:
+                continue
+            length = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
+            # 若路线超出试探预算，用其可行上界覆盖全图中所有可能的更短路线。
+            if length > budget:
+                path = run(vertices[lower <= length + 1e-9])
+            break
+    if path is None:
+        path = run(vertices)
+    if path is None:
+        raise RuntimeError("当前可见图上没有连接起终点的通路。")
+    return path, effort
+
+
+def plan_path(scene, start, goal, *, sides=24, epsilon=0.20, reserve=0.02,
+              heuristic=True, prune=True):
+    """返回离散图最短路与抬升高度，prune=False 用完整图搜索。"""
     if sides < 3 or not np.isfinite([epsilon, reserve]).all() or min(epsilon, reserve) < 0:
         raise ValueError("每圈至少取三个采样点，净空参数必须有限且非负。")
     a, b = np.asarray(start, dtype=float), np.asarray(goal, dtype=float)
@@ -126,15 +160,16 @@ def plan_path(scene, start, goal, *, sides=24, epsilon=0.20, reserve=0.02, heuri
     direct_clearance = float(scene.segment_clearances(a[:2], b[:2]).min(initial=np.inf))
     if direct_clearance > safety:
         path = np.vstack((a, b)) if np.any(a != b) else a[None, :]
-        return PathResult(path, float(np.linalg.norm(b - a)), direct_clearance, len(path), 0, 1)
+        return PathResult(path, float(np.linalg.norm(b - a)), direct_clearance, len(path), 0, 1, 0, 0)
 
     vertices = _vertices(scene, a[:2], b[:2], sides, safety)
-    xy, expanded, tests = _search(scene, vertices, safety, heuristic)
+    xy, effort = _search_with_bound(scene, vertices, safety, heuristic, prune)
     arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
     altitude = a[2] + (b[2] - a[2]) * arc / arc[-1]
     path = np.column_stack((xy, altitude))
     path[[0, -1]] = np.stack((a, b))
     return PathResult(
         path, math.hypot(arc[-1], b[2] - a[2]), scene.path_clearance(path),
-        len(vertices), expanded, tests,
+        len(vertices), sum(row[1] for row in effort), 1 + sum(row[2] for row in effort),
+        max(row[0] for row in effort), len(effort),
     )

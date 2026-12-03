@@ -1,6 +1,7 @@
-"""分段五次 Bézier 轨迹，连续检查净空和导数上界。"""
+"""用连续净空与导数上界约束五次 Bézier 轨迹的分段时长。"""
 
 from dataclasses import dataclass
+from functools import cache
 import math
 
 import numpy as np
@@ -60,12 +61,22 @@ def _clearance_certificate(scene, controls, epsilon, depth):
     return None if second is None else min(first, second)
 
 
-def _peak_bound(controls, depth):
-    """对导数控制多边形细分，收紧导数范数的连续上界。"""
-    if depth == 0:
-        return float(np.linalg.norm(controls, axis=1).max())
-    left, right = subdivide(controls)
-    return max(_peak_bound(left, depth - 1), _peak_bound(right, depth - 1))
+@cache
+def _subdivision_matrix(count):
+    # 细分只对控制点做线性组合，各候选时长共用同一组系数。
+    pieces = [np.eye(count)]
+    for _ in range(4):
+        pieces = [half for piece in pieces for half in subdivide(piece)]
+    return np.vstack(pieces)
+
+
+def _derivative_bounds(controls, duration):
+    bounds = []
+    for _ in range(3):
+        controls = derivative_controls(controls, duration, 1)
+        divided = _subdivision_matrix(len(controls)) @ controls
+        bounds.append(np.linalg.norm(divided, axis=1).max())
+    return np.asarray(bounds)
 
 
 @dataclass
@@ -77,6 +88,7 @@ class Trajectory:
     derivative_bounds: np.ndarray
     tangent_gain: float
     time_scale: float
+    time_trials: int
 
     def evaluate(self, times, order=0):
         times = np.atleast_1d(times).astype(float)
@@ -104,7 +116,8 @@ class Trajectory:
         ]
         return np.r_[np.concatenate(parts), self.knot_times[-1]]
 
-def _control_polygons(points, durations, gain):
+
+def _knot_velocities(points, durations, gain):
     displacements = np.diff(points, axis=0)
     lengths = np.linalg.norm(displacements, axis=1)
     directions = displacements / lengths[:, None]
@@ -117,17 +130,20 @@ def _control_polygons(points, durations, gain):
 
     velocity = np.zeros_like(points)
     velocity[1:-1] = speed[:, None] * tangent
-    outgoing = durations[:, None] * velocity[:-1] / 5.0
-    incoming = durations[:, None] * velocity[1:] / 5.0
-    a, b = points[:-1], points[1:]
+    return velocity
+
+
+def _control_points(a, b, velocity_a, velocity_b, duration):
+    outgoing = np.asarray(duration)[..., None] * velocity_a / 5.0
+    incoming = np.asarray(duration)[..., None] * velocity_b / 5.0
     # 两端控制点间距由共享速度决定，二阶差分为零，得到 C² 连接。
     return np.stack((a, a + outgoing, a + 2.0 * outgoing,
-                     b - 2.0 * incoming, b - incoming, b), axis=1)
+                     b - 2.0 * incoming, b - incoming, b), axis=-2)
 
 
 def generate_trajectory(scene, points, *, epsilon=0.20, tangent_gain=1.0,
-                        limits=(2.5, 2.0, 8.0)):
-    """逐点插值并限制速度、加速度和加加速度。"""
+                        limits=(2.5, 2.0, 8.0), segment_steps=10):
+    """先求可行初值，再固定共享航点速度，压缩每段的执行时间。"""
     points = np.asarray(points, dtype=float)
     limits = np.asarray(limits, dtype=float)
     if len(points) < 2 or not scene.contains(points):
@@ -145,7 +161,8 @@ def generate_trajectory(scene, points, *, epsilon=0.20, tangent_gain=1.0,
     durations = np.maximum(lengths / 1.5, 0.45)
     gains = [tangent_gain * 0.5**i for i in range(7)] + [0.0] if tangent_gain else [0.0]
     for gain in gains:
-        polygons = _control_polygons(points, durations, gain)
+        velocities = _knot_velocities(points, durations, gain)
+        polygons = _control_points(points[:-1], points[1:], velocities[:-1], velocities[1:], durations)
         certificates = [_clearance_certificate(scene, c, epsilon, 14) for c in polygons]
         if all(c is not None for c in certificates):
             break
@@ -153,15 +170,34 @@ def generate_trajectory(scene, points, *, epsilon=0.20, tangent_gain=1.0,
         raise RuntimeError("拟合轨迹未通过连续净空检查。")
 
     orders = np.arange(1, 4)
-    static_bounds = np.array([
-        max(_peak_bound(derivative_controls(c, t, order), 4) for c, t in zip(polygons, durations))
-        for order in orders
-    ])
+    bounds = np.vstack([_derivative_bounds(c, t) for c, t in zip(polygons, durations)])
     # 统一拉伸时间保持几何曲线，并以 1/scale^k 压缩 k 阶导数。
-    scale = max(1.0, float(np.max((static_bounds / limits)**(1.0 / orders)))) * (1.0 + 1e-12)
-    durations = durations * scale
-    bounds = static_bounds / scale**orders
+    scale = max(1.0, float(np.max((bounds / limits)**(1.0 / orders)))) * (1.0 + 1e-12)
+    durations *= scale
+    velocities /= scale
+    bounds /= scale**orders
+
+    trials = 0
+    for i, lower in enumerate(lengths / limits[0]):
+        # 缩短一段只改变该段的控制点，共享航点的物理速度保持不变。
+        for _ in range(segment_steps):
+            if durations[i] - lower < 0.002:
+                break
+            trial = (durations[i] + lower) / 2.0
+            trials += 1
+            controls = _control_points(points[i], points[i+1], velocities[i], velocities[i+1], trial)
+            peak = _derivative_bounds(controls, trial)
+            if np.any(peak > limits):
+                lower = trial
+                continue
+            clearance = _clearance_certificate(scene, controls, epsilon, 14)
+            if clearance is None:
+                lower = trial
+                continue
+            # 高端始终保有可行证书，两类约束通过后才替换原段。
+            durations[i], polygons[i], bounds[i], certificates[i] = trial, controls, peak, clearance
+
     return Trajectory(
         polygons, durations, np.r_[0.0, np.cumsum(durations)],
-        min(certificates), bounds, gain, scale,
+        min(certificates), bounds.max(axis=0), gain, scale, trials,
     )
