@@ -1,4 +1,4 @@
-"""用连续净空与导数上界约束五次 Bézier 轨迹的分段时长。"""
+"""在连续净空和导数限值下联合选择航点速度与分段时长。"""
 
 from dataclasses import dataclass
 from functools import cache
@@ -72,11 +72,13 @@ def _subdivision_matrix(count):
 
 def _derivative_bounds(controls, duration):
     bounds = []
+    duration = np.asarray(duration)[..., None, None]
     for _ in range(3):
-        controls = derivative_controls(controls, duration, 1)
-        divided = _subdivision_matrix(len(controls)) @ controls
-        bounds.append(np.linalg.norm(divided, axis=1).max())
-    return np.asarray(bounds)
+        controls = (controls.shape[-2] - 1) * np.diff(controls, axis=-2) / duration
+        divided = _subdivision_matrix(controls.shape[-2]) @ controls
+        squared_norm = np.einsum("...i,...i->...", divided, divided)
+        bounds.append(np.sqrt(squared_norm.max(axis=-1)))
+    return np.stack(bounds, axis=-1)
 
 
 @dataclass
@@ -89,6 +91,8 @@ class Trajectory:
     tangent_gain: float
     time_scale: float
     time_trials: int
+    velocity_scale: float = 1.0
+    clearance_trials: int = 0
 
     def evaluate(self, times, order=0):
         times = np.atleast_1d(times).astype(float)
@@ -141,9 +145,57 @@ def _control_points(a, b, velocity_a, velocity_b, duration):
                      b - 2.0 * incoming, b - incoming, b), axis=-2)
 
 
+def _joint_timing(scene, points, lengths, velocities, initial, limits, epsilon):
+    # 用 h = gT 表示几何。固定 h 时只需把各阶导数乘 g^j。
+    floor = lengths / limits[0]
+    ceiling = 2.0 * initial
+    progress = np.einsum("ij,ij->i", velocities[:-1] + velocities[1:], np.diff(points, axis=0))
+    chord_time = np.divide(2.0 * lengths**2, progress, out=initial.copy(), where=progress > 0)
+    grid = np.geomspace(floor, ceiling, 36).T
+    reference = np.sort(np.column_stack((grid, initial, np.clip(chord_time, floor, ceiling))), axis=1)
+    shape = reference.shape + (3,)
+    a = np.broadcast_to(points[:-1, None], shape)
+    b = np.broadcast_to(points[1:, None], shape)
+    polygons = _control_points(a, b, velocities[:-1, None], velocities[1:, None], reference)
+    upper = _derivative_bounds(polygons, reference)
+    orders = np.arange(1, 4)
+    with np.errstate(divide="ignore"):
+        capacity = np.min((limits / upper)**(1.0 / orders), axis=-1) * (1.0 - 1e-12)
+
+    clearances = np.full(reference.shape, np.nan)
+    segments = np.arange(len(lengths))
+    checks = 0
+    while True:
+        gain_limit = capacity.max(axis=1).min()
+        gains = np.unique(capacity[(capacity > 0) & (capacity <= gain_limit)])
+        if not gains.size:
+            return None
+        # 在每个可行增益下，取各段最短的参考时长。
+        picks = np.vstack([np.searchsorted(np.maximum.accumulate(row), gains) for row in capacity])
+        totals = reference[segments[:, None], picks].sum(axis=0) / gains
+        best = int(np.argmin(totals))
+        if totals[best] >= initial.sum():
+            return None
+        gain = float(gains[best])
+        choice = picks[:, best]
+        for i, k in zip(segments, choice):
+            if not np.isnan(clearances[i, k]):
+                continue
+            checks += 1
+            clearance = _clearance_certificate(scene, polygons[i, k], epsilon, 14)
+            if clearance is None:
+                capacity[i, k] = 0.0
+                break
+            clearances[i, k] = clearance
+        else:
+            indices = (segments, choice)
+            return (polygons[indices], reference[indices] / gain, clearances[indices],
+                    upper[indices] * gain**orders, reference.size, gain, checks)
+
+
 def generate_trajectory(scene, points, *, epsilon=0.20, tangent_gain=1.0,
-                        limits=(2.5, 2.0, 8.0), segment_steps=10):
-    """先求可行初值，再固定共享航点速度，压缩每段的执行时间。"""
+                        limits=(2.5, 2.0, 8.0), segment_steps=10, optimize_velocity=True):
+    """默认联合分配速度和时间，关闭 optimize_velocity 可复算固定速度基线。"""
     points = np.asarray(points, dtype=float)
     limits = np.asarray(limits, dtype=float)
     if len(points) < 2 or not scene.contains(points):
@@ -170,12 +222,20 @@ def generate_trajectory(scene, points, *, epsilon=0.20, tangent_gain=1.0,
         raise RuntimeError("拟合轨迹未通过连续净空检查。")
 
     orders = np.arange(1, 4)
-    bounds = np.vstack([_derivative_bounds(c, t) for c, t in zip(polygons, durations)])
+    bounds = _derivative_bounds(polygons, durations)
     # 统一拉伸时间保持几何曲线，并以 1/scale^k 压缩 k 阶导数。
     scale = max(1.0, float(np.max((bounds / limits)**(1.0 / orders)))) * (1.0 + 1e-12)
     durations *= scale
     velocities /= scale
     bounds /= scale**orders
+
+    if segment_steps > 0 and optimize_velocity:
+        joint = _joint_timing(scene, points, lengths, velocities, durations, limits, epsilon)
+        if joint is not None:
+            polygons, durations, certificates, bounds, trials, gain_scale, checks = joint
+            return Trajectory(polygons, durations, np.r_[0.0, np.cumsum(durations)],
+                              min(certificates), bounds.max(axis=0), gain, scale,
+                              trials, gain_scale, checks)
 
     trials = 0
     for i, lower in enumerate(lengths / limits[0]):
@@ -185,7 +245,7 @@ def generate_trajectory(scene, points, *, epsilon=0.20, tangent_gain=1.0,
                 break
             trial = (durations[i] + lower) / 2.0
             trials += 1
-            controls = _control_points(points[i], points[i+1], velocities[i], velocities[i+1], trial)
+            controls = _control_points(points[i], points[i + 1], velocities[i], velocities[i + 1], trial)
             peak = _derivative_bounds(controls, trial)
             if np.any(peak > limits):
                 lower = trial
