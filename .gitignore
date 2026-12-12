@@ -2,5 +2,4 @@
 __pycache__/
 .mplconfig/
 results/
-benchmarks.py
 .minco_experiment/

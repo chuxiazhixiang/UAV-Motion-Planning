@@ -1,4 +1,4 @@
-"""在满高圆柱环境的平面可见图上用椭圆界筛选后搜索最短路。"""
+"""在贯穿飞行高度的圆柱之间搜索最短折线。"""
 
 from dataclasses import dataclass
 import heapq
@@ -46,6 +46,7 @@ class CylinderMap:
             for a, b in zip(xy, xy[1:])
         )
 
+
 @dataclass
 class PathResult:
     points: np.ndarray
@@ -68,8 +69,9 @@ def _vertices(scene, start, goal, sides, clearance):
     corners = np.array([[0.0, 0.0], [x_max, 0.0], [0.0, y_max], [x_max, y_max]])
     candidates = np.vstack((rings.reshape(-1, 2), corners))
     candidates = candidates[np.all((candidates >= 0.0) & (candidates <= scene.size[:2]), axis=1)]
-    gaps = np.linalg.norm(candidates[:, None, :] - scene.centers, axis=2) - scene.radii
-    free = candidates[np.all(gaps > clearance, axis=1)]
+    dx = candidates[:, 0, None] - scene.centers[:, 0]
+    dy = candidates[:, 1, None] - scene.centers[:, 1]
+    free = candidates[np.all(dx * dx + dy * dy > (scene.radii + clearance)**2, axis=1)]
     return np.vstack((start, goal, free))
 
 
@@ -116,8 +118,8 @@ def _search(scene, points, safety, heuristic):
 def _search_with_bound(scene, vertices, safety, heuristic, prune):
     effort = []
 
-    def run(candidates):
-        path, expanded, tests = _search(scene, candidates, safety, heuristic)
+    def run(candidates, obstacles):
+        path, expanded, tests = _search(obstacles, candidates, safety, heuristic)
         effort.append((len(candidates), expanded, tests))
         return path
 
@@ -125,20 +127,32 @@ def _search_with_bound(scene, vertices, safety, heuristic, prune):
     if heuristic and prune:
         start, goal = vertices[:2]
         direct = np.linalg.norm(goal - start)
-        lower = np.linalg.norm(vertices - start, axis=1) + np.linalg.norm(vertices - goal, axis=1)
+
+        def via(points):
+            return np.linalg.norm(points - start, axis=1) + np.linalg.norm(points - goal, axis=1)
+
+        lower = via(vertices)
+        # 椭圆是凸集。若膨胀圆与椭圆相交，圆心的距离和至多比预算多两个半径。
+        near = via(scene.centers) - 2 * (scene.radii + safety)
+
+        def search_ellipse(budget):
+            mask = near <= budget + 1e-9
+            local = CylinderMap(scene.size, scene.centers[mask], scene.radii[mask])
+            return run(vertices[lower <= budget + 1e-9], local)
+
         radius = scene.radii.max() + safety
         for width in (2.0 * radius, 4.0 * radius):
             budget = math.hypot(direct, 2.0 * width)
-            path = run(vertices[lower <= budget + 1e-9])
+            path = search_ellipse(budget)
             if path is None:
                 continue
             length = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
             # 若路线超出试探预算，用其可行上界覆盖全图中所有可能的更短路线。
             if length > budget:
-                path = run(vertices[lower <= length + 1e-9])
+                path = search_ellipse(length)
             break
     if path is None:
-        path = run(vertices)
+        path = run(vertices, scene)
     if path is None:
         raise RuntimeError("当前可见图上没有连接起终点的通路。")
     return path, effort
@@ -152,10 +166,13 @@ def plan_path(scene, start, goal, *, sides=24, epsilon=0.20, reserve=0.02,
     a, b = np.asarray(start, dtype=float), np.asarray(goal, dtype=float)
     if a.shape != (3,) or b.shape != (3,) or not scene.contains(np.stack((a, b))):
         raise ValueError("起点和终点应为工作空间内的三维坐标。")
-    safety = epsilon + reserve
-    for point in (a, b):
-        if np.any(scene.segment_clearances(point[:2], point[:2]) <= safety):
-            raise ValueError("起点或终点不满足规划净空。")
+    endpoints = np.stack((a[:2], b[:2]))
+    gaps = np.linalg.norm(endpoints[:, None] - scene.centers, axis=2) - scene.radii
+    slack = gaps.min(initial=np.inf) - epsilon
+    if slack <= 0:
+        raise ValueError("起点或终点不满足规划净空。")
+    # 折线为后续平滑留出余量。端点空间不足时减小余量，轨迹净空要求不变。
+    safety = epsilon + min(reserve, 0.75 * slack)
 
     direct_clearance = float(scene.segment_clearances(a[:2], b[:2]).min(initial=np.inf))
     if direct_clearance > safety:
