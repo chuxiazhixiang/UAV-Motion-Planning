@@ -1,4 +1,4 @@
-"""用航点速度和分段时长规划 C² 连续的五次 Bézier 轨迹。"""
+"""C2-continuous quintic Bezier trajectories through fixed waypoints."""
 from dataclasses import dataclass
 from functools import cache
 from math import comb
@@ -7,13 +7,13 @@ import numpy as np
 
 from path_planner import CLEARANCE
 
-LIMITS = np.array([2.5, 2.0, 8.0])  # 速度、加速度、加加速度的范数限值
-# 二次 Bernstein 基函数两两乘积在 [0,1] 上的积分
+LIMITS = np.array([2.5, 2.0, 8.0])  # Speed, acceleration and jerk limits in SI units
+# Gram matrix of the quadratic Bernstein basis for integrating squared jerk.
 GRAM = np.array([[6, 3, 1], [3, 4, 3], [1, 3, 6]]) / 30
 
 
 def evaluate(controls, u):
-    """以归一化时间 u 求一段 Bézier 曲线的值。"""
+    """Evaluate one Bezier segment at normalized times u in [0, 1]."""
     n = len(controls) - 1
     u = np.atleast_1d(u)[:, None]
     k = np.arange(n + 1)
@@ -40,7 +40,7 @@ class Trajectory:
 
 @cache
 def subdivision(n):
-    """将导数曲线均分成八段的线性变换，去掉重复的分界点。"""
+    """Map n control points to eight equal subcurves, sharing endpoints."""
     parts = np.eye(n)[None]
     for _ in range(3):
         levels = [parts]
@@ -54,17 +54,18 @@ def subdivision(n):
 
 
 def stop_times(lengths):
-    """逐点静止的五次直线插值有解析峰值，给出可行的时长上界。"""
+    """Minimum durations in seconds for straight quintic segments with stops at both ends."""
     v, a, j = LIMITS
     return np.maximum.reduce([1.875 * lengths / v, np.sqrt(10 * lengths / (np.sqrt(3) * a)),
                               np.cbrt(60 * lengths / j)])
 
 
 def costs(delta, lengths, velocity, periods, weight):
-    """按段并行计算转移代价。前三维下标依次是段号、入口和出口速度编号。"""
+    """Tabulate costs by segment, entry speed, exit speed and duration."""
     m, n = periods.shape
     k = velocity.shape[1]
     speeds = np.linspace(0., LIMITS[0], k)
+    # Keep the two middle control points in order when projected onto the chord.
     mask = periods[:, :, None, None] * (speeds[:, None] + speeds) <= 2.5 * lengths[:, None, None, None]
     mask[0, :, 1:, :] = False
     mask[-1, :, :, 1:] = False
@@ -72,7 +73,7 @@ def costs(delta, lengths, velocity, periods, weight):
     t = periods[seg, slot]
     a, b = velocity[seg, left], velocity[seg + 1, right]
     mid = 5 * delta[seg] / t[:, None] - 2 * (a + b)
-    # 两端 jerk 超限即可淘汰，避免对这部分曲线做细分。
+    # Reject excessive endpoint jerk before subdividing the derivative curves.
     bound = (LIMITS[2] * t**2 / 12)**2
     keep = (((mid - a)**2).sum(1) <= bound) & (((mid - b)**2).sum(1) <= bound)
     d = np.stack((a, a, mid, b, b), axis=1)
@@ -80,19 +81,21 @@ def costs(delta, lengths, velocity, periods, weight):
     for order, limit in enumerate(LIMITS, 1):
         if order > 1:
             d = (6 - order) * np.diff(d, axis=1) / t[:, None, None]
+        # Each subcurve lies in its control hull, so this bounds the whole segment.
         hull = subdivision(6 - order) @ d
         keep = np.einsum("...i,...i->...", hull, hull).max(axis=-1) <= limit**2 * (1 + 1e-12)
         seg, slot, left, right, t, d = (v[keep] for v in (seg, slot, left, right, t, d))
     energy = t * np.sum((GRAM @ d) * d, axis=(1, 2))
     cost = np.full((m, k, k, n), np.inf)
     cost[seg, left, right, slot] = t + weight * energy
+    # The analytic stop profile is feasible even if the hull bound is too loose.
     stop = periods[:, -1]
     cost[:, 0, 0, -1] = stop + weight * 720 * lengths**2 / stop**5
     return cost
 
 
 def best_chain(cost):
-    """对每对速度先选时长，再从静止出发逐层递推，终点也取静止状态。"""
+    """Find the least-cost sequence of speeds and durations, starting and ending at rest."""
     total = np.full(cost.shape[1], np.inf)
     total[0] = 0.
     parents = []
@@ -101,7 +104,7 @@ def best_chain(cost):
         parents.append(candidate.argmin(axis=0))
         total = candidate.min(axis=0)
     if not np.isfinite(total[0]):
-        raise RuntimeError("没有通过安全检验的速度序列")
+        raise RuntimeError("No feasible sequence of waypoint speeds remains.")
     states = np.zeros(len(cost) + 1, dtype=int)
     for i in reversed(range(len(cost))):
         states[i] = parents[i][states[i + 1]]
@@ -121,7 +124,10 @@ SPLIT = split_matrix()
 
 
 def violation(env, curve, clearance, depth=10, start=0., span=1.):
-    """检验整段控制多边形。返回碰撞时刻和圆柱下标，细分到上限仍存疑则拒绝。"""
+    """Return None for a safe segment, or (u, cylinder index) for a violation.
+
+    A missing index means subdivision reached its limit without proving clearance.
+    """
     xy = curve[:, :2]
     c = env.cylinders[:, :2]
     r = env.cylinders[:, 3] + clearance
@@ -129,7 +135,8 @@ def violation(env, curve, clearance, depth=10, start=0., span=1.):
     square = chord @ chord
     u = np.clip((c - xy[0]) @ chord / square, 0., 1.) if square else np.zeros(len(c))
     normal = xy[0] + u[:, None] * chord - c
-    # 法向量从圆心指向弦的最近点，所有控制点须在切线的外侧。
+    # The closest point on the chord sets the tangent normal for each disk.
+    # If all control points lie beyond that tangent, so does the curve.
     proj = (xy - xy[0]) @ normal.T
     limit = (normal * (c - xy[0])).sum(axis=1) + r * np.linalg.norm(normal, axis=1)
     if np.all(proj > limit + 1e-12) and np.all((curve >= 0) & (curve <= env.space_size)):
@@ -146,7 +153,7 @@ def violation(env, curve, clearance, depth=10, start=0., span=1.):
 
 
 def exclude_collisions(cost, u, obstacle, clearance, ends, velocities, periods):
-    """复用已知碰撞时刻，排除同一段内在该时刻撞到同一圆柱的其他转移。"""
+    """Drop other transitions that hit the same cylinder at normalized time u."""
     def phi(x):
         return x * (1 - x)**3 * (1 + 3 * x)
 
@@ -159,7 +166,7 @@ def exclude_collisions(cost, u, obstacle, clearance, ends, velocities, periods):
 
 
 def trajectory_clearance(env, points):
-    """取折线剩余净空的一半，最多额外留 5 mm。逐点静止轨迹仍然可行。"""
+    """Reserve half the spare clearance, up to 5 mm, so the stop profile stays feasible."""
     c = env.cylinders
     edges = np.diff(points[:, :2], axis=0)
     offset = c[:, :2] - points[:-1, None, :2]
@@ -169,19 +176,19 @@ def trajectory_clearance(env, points):
     distance = np.linalg.norm(offset - ratio.clip(0., 1.)[..., None] * edges[:, None], axis=-1)
     slack = (distance - c[:, 3]).min(initial=np.inf) - CLEARANCE
     if slack <= 0:
-        raise ValueError("输入折线与膨胀圆柱相交")
+        raise ValueError("The input path intersects an inflated cylinder.")
     return CLEARANCE + min(.005, slack / 2)
 
 
 def plan_trajectory(env, points, *, weight=0.03, speed_count=9, time_count=22):
-    """选择安全的过点速度和时长，weight 是 jerk 平方积分的权重。"""
+    """Minimize flight time plus weight times integrated squared jerk on a discrete grid."""
     if time_count < 2 or speed_count < 1:
-        raise ValueError("至少需要两档时长和一档速度")
+        raise ValueError("Use at least two durations and one speed.")
     points = np.asarray(points, dtype=float)
     delta = np.diff(points, axis=0)
     lengths = np.linalg.norm(delta, axis=1)
     if np.any(lengths <= 0):
-        raise ValueError("相邻航点重合")
+        raise ValueError("Consecutive waypoints must be distinct.")
     clearance = trajectory_clearance(env, points)
     unit = delta / lengths[:, None]
     dirs = np.zeros_like(points)
@@ -199,7 +206,8 @@ def plan_trajectory(env, points, *, weight=0.03, speed_count=9, time_count=22):
         z = t[:, None] * v[1:] / 5
         p, q = points[:-1], points[1:]
         controls = np.stack((p, p + x, p + 2 * x, q - 2 * z, q - z, q), axis=1)
-        # 只检测当前最优链。删去不可行转移后重新递推，已通过的段无需重复检测。
+        # Check only the cheapest chain. A verified segment stays valid across
+        # retries because its endpoint speeds and duration fix its shape.
         valid = True
         for i, curve in enumerate(controls):
             key = (i, states[i], states[i + 1], slots[i])

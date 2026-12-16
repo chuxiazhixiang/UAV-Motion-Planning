@@ -1,4 +1,4 @@
-"""用于对比的栅格搜索、视线剪枝和两类五次多项式轨迹。"""
+"""Grid paths, line-of-sight shortcuts and two quintic trajectory baselines."""
 import numpy as np
 
 from path_planner import Path, astar, gaps, geometry, lift, visible
@@ -6,7 +6,7 @@ from trajectory_planner import GRAM, LIMITS, Trajectory, stop_times, subdivision
 
 
 def grid_plan(env, start, goal, shortcut=False):
-    """半米间距的八邻域栅格，起终点须在格点上。"""
+    """Run eight-connected A* on a 0.5 m grid with both endpoints on grid nodes."""
     ends, centers, radii = geometry(env, start, goal)
     step = 0.5
     shape = (np.asarray(env.space_size[:2]) / step).astype(int) + 1
@@ -14,10 +14,10 @@ def grid_plan(env, start, goal, shortcut=False):
     free = (gaps(grid * step, centers, radii) > 0).all(axis=1)
     terminals = ends[:, :2] / step
     if not np.all(terminals == np.round(terminals)):
-        raise ValueError("端点不在栅格上")
+        raise ValueError("Start and goal must lie on grid nodes.")
     free[np.ravel_multi_index(terminals.astype(int).T, shape)] = False
     cells = np.vstack((terminals.astype(int), grid[free]))
-    # 四周补一圈无效下标，避免边界格点的邻居越界。
+    # A one-cell border gives off-grid neighbors the same index as blocked cells.
     index = np.full(shape + 2, -1, dtype=int)
     index[tuple((cells + 1).T)] = np.arange(len(cells))
     offsets = np.indices((3, 3)).reshape(2, -1).T
@@ -25,7 +25,7 @@ def grid_plan(env, start, goal, shortcut=False):
     neighbors = [row[row >= 0] for row in ids]
     path, expanded, checks = astar(cells * step, centers, radii, neighbors=neighbors)
     if path is None:
-        raise RuntimeError("栅格中没有通路")
+        raise RuntimeError("No route connects the endpoints on the grid.")
     if shortcut:
         selected = [0]
         while selected[-1] < len(path) - 1:
@@ -39,14 +39,16 @@ def grid_plan(env, start, goal, shortcut=False):
 
 
 def stop(points):
+    """Repeat each endpoint three times for zero velocity and acceleration at every stop."""
     distance = np.linalg.norm(np.diff(points, axis=0), axis=1)
     q = np.repeat(np.stack((points[:-1], points[1:]), axis=1), 3, axis=1)
     return Trajectory(q, stop_times(distance))
 
 
 def minimum_jerk(points, periods):
-    """给定每段时长，求一组或多组通过全部航点的最小 jerk 曲线。"""
-    # 平移各段起点至原点。五列依次乘 T v0、T² a0、T v1、T² a1、终点位移。
+    """Fit a minimum-jerk curve for each row of segment durations."""
+    # With the segment origin at p0, the columns act on
+    # T*v0, T^2*a0, T*v1, T^2*a1 and p1 - p0, respectively.
     transform = np.array([[0, 0, 0, 0, 0], [.2, 0, 0, 0, 0], [.4, .05, 0, 0, 0],
                           [0, 0, -.4, .05, 1], [0, 0, -.2, 0, 1], [0, 0, 0, 0, 1]])
     third = np.diff(transform, n=3, axis=0)
@@ -54,7 +56,7 @@ def minimum_jerk(points, periods):
     batches, segments = periods.shape
     scale = periods[..., None] ** np.array([1, 2, 1, 2, 0])
     local = kernel * scale[..., None] * scale[..., None, :] / periods[..., None, None]**5
-    # 每段只影响相邻两航点的速度和加速度。首尾两点均静止。
+    # Each segment couples only the velocities and accelerations at its two ends.
     count = 2 * len(points)
     h = np.zeros((batches, count, count))
     rhs = np.zeros((batches, count, 3))
@@ -78,7 +80,7 @@ def minimum_jerk(points, periods):
 
 
 def rates(polygons, periods):
-    # 按同一倍率伸缩时间时，j 阶导数按倍率的 -j 次幂变化。
+    # Stretching time by a factor of s scales the j-th derivative by s**(-j).
     scale = np.zeros(len(periods))
     d = polygons
     for j, limit in enumerate(LIMITS, 1):
@@ -97,7 +99,7 @@ def candidates(lengths):
 
 
 def unconstrained(points):
-    """仅控制导数上限，未施加避障约束，作为平滑后碰撞的对照。"""
+    """Pick the fastest rescaled minimum-jerk curve without checking clearance."""
     periods = candidates(np.linalg.norm(np.diff(points, axis=0), axis=1))
     anchors, offsets = minimum_jerk(points, periods)
     polygons = anchors + offsets

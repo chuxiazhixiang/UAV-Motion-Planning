@@ -1,4 +1,4 @@
-"""按课程给定的几何与随机参数构造三维飞行环境。"""
+"""Flight volume and cylinder layout for the course simulation."""
 
 import numpy as np
 
@@ -16,13 +16,14 @@ class FlightEnvironment:
     @staticmethod
     def generate_random_cylinders(space_size, N, min_radius, max_radius,
                                   min_height, max_height, max_tries=100_000):
-        """筒体按半径、高度、中心的顺序采样，拒绝互相重叠的候选。"""
+        """Return non-overlapping cylinders as (x, y, height, radius) in meters."""
         width, length, ceiling = space_size
         cylinders = np.empty((N, 4))
         used = 0
         for _ in range(max_tries):
             if used == N:
                 break
+            # Draw height even when fixed to match the course generator for a given seed.
             radius, height = np.random.uniform(
                 [min_radius, min_height], [max_radius, min(max_height, ceiling)]
             )
@@ -34,7 +35,7 @@ class FlightEnvironment:
             cylinders[used] = (*center, height, radius)
             used += 1
         if used != N:
-            raise RuntimeError("Unable to place all non-overlapping cylinders.")
+            raise RuntimeError("Could not place all cylinders without overlap.")
         return cylinders
 
     def is_outside(self, point):

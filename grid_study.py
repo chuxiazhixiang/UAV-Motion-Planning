@@ -1,4 +1,4 @@
-"""在相同圆柱和航点上，仅改变过点速率与分段时长的离散精度。"""
+"""Compare speed and duration grids on the same saved paths."""
 import argparse
 import json
 from pathlib import Path
@@ -16,9 +16,9 @@ def study(data):
     cases = json.loads((data / "solutions.json").read_text(encoding="utf-8"))
     batch = [case for case in cases if case["group"] == "batch"]
     if not batch:
-        raise ValueError("需要先运行完整的 experiments.py 批量实验")
+        raise ValueError("No batch maps found. Run experiments.py without --demo first.")
 
-    # 相邻两组的区间数成整数倍，细网格包含粗网格的节点。
+    # Each finer grid retains every speed and duration from the previous grid.
     rows = []
     weight = 0.03
     for k, n in ((5, 8), (9, 22), (17, 43)):
@@ -33,11 +33,12 @@ def study(data):
             scores.append(cost)
             rows.append(dict(cylinders=case["cylinders"], seed=case["seed"],
                              speeds=k, durations=n, cost_s=cost, **m))
-        print(f"{k} × {n}，联合代价 {mean(scores):.4f} ± {stdev(scores):.4f} s")
+        print(f"{k} x {n} grid, mean cost {mean(scores):.4f} +/- {stdev(scores):.4f} s")
     write_csv(data, "grid_study", rows)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=Path("results"))
+    parser.add_argument("--data", type=Path, default=Path("results"),
+                        help="batch directory with solutions.json (default: %(default)s)")
     study(parser.parse_args().data)

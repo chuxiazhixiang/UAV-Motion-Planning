@@ -1,77 +1,85 @@
-# 圆柱障碍环境中的路径与轨迹规划
+# UAV-Motion-Planning
 
-在 20 m × 20 m × 5 m 的飞行区域内，从 (1, 2, 0) 飞至 (18, 18, 3)。圆柱贯穿整个飞行高度，飞行器到柱面的距离须大于 0.20 m。默认场景为 100 根圆柱，随机种子 42。
+This simulation for the Intelligent Mobile Robotics course plans a flight from `(1, 2, 0)` to `(18, 18, 3)` m in a 20 x 20 x 5 m room. The unmanned aerial vehicle (UAV) is modeled as a point mass. It must stay more than 0.20 m from each floor-to-ceiling cylinder.
 
-## 运行
+## Run the demo
 
-使用 Python 3.10 或更高版本。已安装 NumPy 和 Matplotlib 时，进入项目目录直接执行
+Use Python 3.10 or later. From the repository root, run `python main.py` if NumPy and Matplotlib are already installed. For a fresh environment on Linux or macOS, run
 
-```bash
+```sh
+git clone https://github.com/chuxiazhixiang/UAV-Motion-Planning.git
+cd UAV-Motion-Planning
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 python main.py
 ```
 
-程序同时打开两个图窗。第一张图标出起终点和三维折线，第二张图把离散航点叠加到三轴位置曲线上。无图形桌面时，运行 `python main.py --no-show`，两张图的 PDF 和 PNG 会写入 `results/`。
+On Windows, activate the environment with `.venv\Scripts\Activate.ps1` in PowerShell. The demo opens two Matplotlib windows. On a headless machine, `python main.py --no-show` writes both plots to `results/` as PDF and PNG. All calculations run on the CPU.
 
-若需单独安装依赖，可用 `python -m venv .venv` 创建虚拟环境，激活后执行 `python -m pip install -r requirements.txt`。图窗使用 Matplotlib 的交互后端。运行无需 GPU、外部地图或下载权重。
-
-| 三维路径 | 轨迹与航点 |
+| 3D path | Position and waypoint times |
 |:---:|:---:|
-| ![三维路径](docs/path.png) | ![三轴位置](docs/trajectory.png) |
+| ![Path through the cylinders](docs/path.png) | ![Position along each axis with markers at the waypoints](docs/trajectory.png) |
 
-示例得到 8 个航点，路径长 23.5975 m，飞行时间 15.9943 s。折线和轨迹的最小净空分别为 0.2101 m 和 0.2123 m。
+With 100 cylinders and seed 42, the path has 8 waypoints and a length of 23.5975 m. Flight time is 15.9943 s. Minimum clearance is 0.2101 m along the path and 0.2123 m along the trajectory.
 
-![三处局部放大，浅蓝环为 0.20 m 安全区](docs/details.png)
+![A narrow gap, a grid detour and a turn that cuts into the clearance band](docs/details.png)
 
-左图显示可见图路径穿过栅格绕开的窄隙。中图显示剪枝后仍存在的绕行。右图中，蓝色虚线通过了航点，却在两个航点之间侵入浅蓝色安全区。绿色轨迹通过了整段净空检验。
+The pale rings mark the 0.20 m clearance band. In the right panel, the dashed blue minimum-jerk curve passes through every waypoint but enters the band between two of them. The green curve clears the cylinder throughout the turn.
 
-## 方法
+## Reproduce the figures and tables
 
-- [仿真环境](flight_environment.py) 保留[课程项目](https://github.com/sli-zju/Intelligent_Mobile_Robotics_Project/tree/df1f00bc4cf181ea460a6118b5ce0a768843267c)的采样顺序、圆柱数组、边界和碰撞判据，对距离判断作向量化处理，绘图时可暂缓显示窗口。使用 `np.random.seed` 可复现原始布局。
-- [路径规划](path_planner.py) 在膨胀圆的外接多边形上取点，检验整条候选边。椭圆限制 A* 的搜索范围，必要时逐步扩大至完整可见图。高度按水平弧长分配。最短路结论仅适用于构造出的有限图。
-- [轨迹规划](trajectory_planner.py) 用分段五次 Bézier 曲线依次通过航点。动态规划选择过点速度和时长，控制速度、加速度和加加速度的模，并对候选曲线递归细分检查连续净空。
-- [独立核验](validation.py) 用投影计算线段净空，用幂基多项式的端点和驻点复算曲线净空、导数峰值与加加速度平方积分。浮点求根用于交叉核验，规划阶段的安全判断依据控制多边形。
-
-## 复现实验
-
-```bash
+```sh
 python -m unittest -v
-python experiments.py --demo --output results/demo
 python experiments.py
 python grid_study.py
 python visualize.py
 ```
 
-第二条命令只比较示例地图。第三条命令在同一地图上分别比较四种路径方法，再对椭圆搜索得到的同一组航点比较四种轨迹方法。全量实验含示例、人工柱列和三种密度各 30 个种子，完整可见图耗时较长。第四条命令复用这些航点，把速率与时长网格从 5 × 8 逐步加密至 9 × 22、17 × 43。最后一条命令读取已存结果绘图。
+The full run includes the demo, a row of cylinders blocking the direct route, and 30 seeds at each of three obstacle densities. The grid study needs the full run. To check just the demo in a separate directory, use
 
-| 输出文件 | 内容 |
+```sh
+python experiments.py --demo --output results/demo
+python visualize.py --data results/demo --output results/demo/figures
+```
+
+| Output under `results/` | What to look for |
 | --- | --- |
-| `config.json`、`cases.csv` | 环境、种子、实验配置和端点不合法的原因 |
-| `grid_study.csv` | 三种网格的逐图联合代价与运动约束核验结果，cost_s 为通行时间加上 0.03 倍的加加速度平方积分 |
-| `timings.csv` | 每次规划计时，单位 ns。每种方法预热一次，轮换顺序测五次 |
-| `paths.csv`、`trajectories.csv` | 每个布局的独立复核指标与耗时中位数，耗时单位 ms |
-| `summary.csv` | 按方法和障碍物数量统计的均值、样本标准差和极值 |
-| `solutions.json`、`figures/` | 圆柱、路径、时长、控制点及复绘的 PDF 和 PNG |
+| `figures/` | PDF and PNG plots of the path, trajectory, close-ups, distributions, speed and jerk, and the cylinder barrier |
+| `paths.csv`, `trajectories.csv` | Per-map metrics. Filter on `group=demo` for Tables 1 and 2. |
+| `summary.csv` | Table 3 uses path rows by cylinder count. Table 4 uses trajectory rows with `cylinders=all`, including `valid` and the minimum of `gap_m`. |
+| `grid_study.csv` | Cost and constraint checks for each path at three grid resolutions |
+| `config.json`, `cases.csv` | Settings, seeds and rejected endpoints |
+| `solutions.json` | Cylinder geometry, paths, segment durations and Bezier control points |
+| `timings.csv` | Individual planning times in nanoseconds |
 
-默认输出目录为 `results/`。可用 `python experiments.py --output out` 指定数据目录，再用 `python grid_study.py --data out` 复核离散精度、`python visualize.py --data out --output out/figures` 复绘。已有同名结果文件会更新。
+Each method runs once to warm up, then five times in rotating order. The reported planning time is the mean of the per-map medians. Map generation, independent checks, plotting and file I/O are outside the timer. Timings below are from a single CPU thread on a Xeon Gold 6430. The reference run used Python 3.10.12, NumPy 2.2.6 and Matplotlib 3.10.9.
 
-## 对照结果
+## Batch results
 
-批量实验采用 50、100、150 根圆柱，种子均为 0 至 29。90 个布局中有 27 个起点或终点不合法。下表在余下 63 个布局上逐图配对，示例与人工柱列单独记录。计时不含环境生成、事后复核、文件读写及绘图。运行时间会随硬件与机器负载变化。
+The three sets use 50, 100 and 150 cylinders with seeds 0 through 29. In 27 of the 90 layouts, the start or goal already violates the clearance requirement. The comparisons use the remaining 63 layouts, with the demo and barrier recorded separately.
 
-| 路径方法 | 平均长度 (m) | 平均计算耗时 (ms) |
+| Path method | Mean length (m) | Mean planning time (ms) |
 | --- | ---: | ---: |
-| 八邻域栅格 A* | 24.508 | 14.17 |
-| 栅格 A* 加视线剪枝 | 23.941 | 14.36 |
-| 完整可见图 | 23.623 | 223.95 |
-| 椭圆限长搜索 | 23.623 | 8.39 |
+| Eight-connected grid A* | 24.508 | 14.17 |
+| Grid A* with shortcuts | 23.941 | 14.36 |
+| Full visibility graph | 23.623 | 223.95 |
+| Ellipse search | 23.623 | 8.39 |
 
-| 轨迹方法 | 合格数 | 平均通行时间 (s) | 平均加加速度平方积分 (m²/s⁵) |
+All four trajectory methods use the waypoints from the ellipse search. The means include all 63 trajectories per method, including the 19 minimum-jerk trajectories that violated clearance.
+
+| Trajectory method | Passed | Mean flight time (s) | Mean integrated squared jerk (m²/s⁵) |
 | --- | ---: | ---: | ---: |
-| 逐点停稳 | 63 | 20.94 | 102.18 |
-| 不约束净空的最小加加速度曲线 | 44 | 15.54 | 13.90 |
-| 仅优化时间 | 63 | 15.09 | 41.31 |
-| 联合优化时间与平滑性 | 63 | 15.26 | 31.74 |
+| Stop at each waypoint | 63/63 | 20.94 | 102.18 |
+| Minimum jerk without clearance constraints | 44/63 | 15.54 | 13.90 |
+| Flight time only | 63/63 | 15.09 | 41.31 |
+| Flight time and squared jerk | 63/63 | 15.26 | 31.74 |
 
-在相同的 63 组航点上，5 × 8、9 × 22、17 × 43 三种网格的平均联合代价分别为 18.4281、16.2146、15.8872 s。比较时权重均为 0.03 s⁶/m²。最细网格每段最多考察 12427 个组合，默认网格为 1782 个。
+The last method minimizes flight time plus 0.03 times integrated squared jerk. The mean cost for 5 x 8, 9 x 22 and 17 x 43 speed and duration grids was 18.4281, 16.2146 and 15.8872 s, respectively. The default 9 x 22 grid has at most 1,782 transitions per segment.
 
-轨迹统计包含未合格的对照轨迹。合格要求最小净空大于 0.20 m、曲线不越界、按序插值、首尾静止、速度和加速度连续，且速度、加速度和加加速度峰值分别不超过 2.5 m/s、2 m/s²、8 m/s³。规划时对折线剩余净空取一半作为附加余量，上限为 5 mm。模型只适用于本仿真的质点运动和等高静态圆柱。
+## Planning and checks
+
+- [Environment](flight_environment.py) follows the [course simulator](https://github.com/sli-zju/Intelligent_Mobile_Robotics_Project/tree/df1f00bc4cf181ea460a6118b5ce0a768843267c) for cylinder sampling, map bounds and collision checks.
+- [Path search](path_planner.py) samples the vertices of a 16-sided polygon around each inflated cylinder. A* searches the planar visibility graph, trying short detours first. Altitude varies linearly with horizontal arc length. The shortest-path guarantee applies to the sampled graph.
+- [Trajectory planning](trajectory_planner.py) uses dynamic programming to choose waypoint speeds and segment durations. Quintic Bezier segments share velocity and acceleration at each waypoint. Subdivision bounds the derivatives and checks clearance between waypoints.
+- [Validation](validation.py) checks whole line segments and evaluates the trajectory at endpoints and stationary points. It checks waypoint interpolation, continuity, rest at both ends, map bounds, clearance and the speed, acceleration and jerk limits of 2.5 m/s, 2 m/s² and 8 m/s³.

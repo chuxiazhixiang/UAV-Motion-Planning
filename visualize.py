@@ -1,4 +1,4 @@
-"""从实验记录复绘报告用图。运行 experiments.py 后执行本文件。"""
+"""Regenerate the report figures from saved experiment results."""
 import argparse
 import csv
 import json
@@ -61,6 +61,7 @@ def details(env, paths, curves):
 
 
 def profiles(curves):
+    """Plot segments separately so jumps in jerk at waypoints remain visible."""
     fig, axes = plt.subplots(2, 1, figsize=(3.23, 2.70), sharex=True, layout="constrained")
     for method, label, color in [("stop", "Stop", BLUE), ("balanced", "Balanced", GREEN)]:
         tr = curves[method]
@@ -113,6 +114,7 @@ def distribution(directory):
 
 
 def wall_view(case):
+    """Rotate the map so the along-track axis points from start to goal."""
     fig, ax = plt.subplots(figsize=(3.22, 1.98), layout="constrained")
     a, b = np.array([START, GOAL])[:, :2]
     axis = (b-a) / np.linalg.norm(b-a)
@@ -136,8 +138,10 @@ def wall_view(case):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=Path("results"))
-    parser.add_argument("--output", type=Path, default=Path("results/figures"))
+    parser.add_argument("--data", type=Path, default=Path("results"),
+                        help="directory written by experiments.py (default: %(default)s)")
+    parser.add_argument("--output", type=Path, default=Path("results/figures"),
+                        help="directory for PDF and PNG figures (default: %(default)s)")
     args = parser.parse_args()
     cases = json.loads((args.data / "solutions.json").read_text())
     demo = next(c for c in cases if c["group"] == "demo")

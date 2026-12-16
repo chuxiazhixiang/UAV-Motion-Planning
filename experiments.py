@@ -1,7 +1,7 @@
-"""按地图配对比较路径和轨迹方法，保存每次计时及独立校验结果。"""
+"""Compare planners on the same maps and save timings and validation results."""
 import os
 
-# 小型矩阵使用单线程，固定对照实验的线程设置。
+# Use one thread for the small matrix operations in all timing runs.
 for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ[variable] = "1"
 
@@ -27,7 +27,7 @@ SEEDS = range(30)
 
 
 def wall():
-    """人工柱列垂直于起终点连线，用来检验椭圆内无解时的行为。"""
+    """Place a row of cylinders across all three search ellipses to force a full search."""
     a, b = np.array([START, GOAL])[:, :2]
     direction = (b - a) / np.linalg.norm(b - a)
     normal = np.array([-direction[1], direction[0]])
@@ -47,7 +47,7 @@ def layouts(demo_only):
 
 
 def timed(methods, repeats, raw, case, stage):
-    # 每种方法先预热一次。逐轮轮换首个执行的方法，尽量分散运行顺序的影响。
+    # Warm up each method once, then rotate the order to reduce timing bias.
     answers = {}
     for name, fn in methods.items():
         try:
@@ -91,6 +91,7 @@ def compare(env, case, repeats, raw, paths, trajectories, objects):
         return
     final = routes["ellipse"]
     assert abs(final.length - routes["full"].length) < 1e-8
+    # All trajectory methods use the same waypoints, even when the grid path differs.
     points = final.points
     methods = {
         "stop": lambda: stop(points),
@@ -122,7 +123,7 @@ def write_csv(output, name, rows):
 
 
 def summarize(paths, trajectories):
-    """先对同一布局取计时中位数，再在布局之间计算均值和样本标准差。"""
+    """Give each map equal weight, using its median runtime for each method."""
     summary = []
     for stage, rows, metrics in [
         ("path", paths, ["length_m", "points", "checks", "expanded", "ms", "gap_m"]),
@@ -147,9 +148,11 @@ def summarize(paths, trajectories):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--demo", action="store_true", help="仅比较固定演示环境")
-    parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--output", type=Path, default=Path("results"))
+    parser.add_argument("--demo", action="store_true", help="run only the map from main.py")
+    parser.add_argument("--repeats", type=int, default=5,
+                        help="timed runs per method and map after warm-up (default: %(default)s)")
+    parser.add_argument("--output", type=Path, default=Path("results"),
+                        help="directory for CSV and JSON files (default: %(default)s)")
     args = parser.parse_args()
     out = args.output
     out.mkdir(parents=True, exist_ok=True)

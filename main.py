@@ -1,4 +1,4 @@
-"""课程演示。运行后同时显示三维路径与三轴位置曲线。"""
+"""Plot the 3D path and the x, y and z coordinates over time."""
 import argparse
 from pathlib import Path
 
@@ -45,7 +45,8 @@ def save_figure(fig, directory, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--no-show", action="store_true", help="无显示器时将两张图保存到 results")
+    parser.add_argument("--no-show", action="store_true",
+                        help="save both figures as PDF and PNG in results/ without opening windows")
     args = parser.parse_args()
     if args.no_show:
         matplotlib.use("Agg")

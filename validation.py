@@ -1,4 +1,4 @@
-"""独立复算路径与轨迹指标。所有检验均在计时区间之外执行。"""
+"""Independent checks for paths and trajectories, run outside the timing loop."""
 from math import comb, hypot
 
 import numpy as np
@@ -9,7 +9,10 @@ from trajectory_planner import LIMITS
 
 
 def lower_bound(env, start, goal):
-    """将膨胀圆盘放松为垂直于起终点连线的开直径，求有序通过这些截线的最短折线。"""
+    """Bound path length from below by replacing each disk with an open diameter.
+
+    In these coordinates, x runs from start to goal and the diameters run along y.
+    """
     start, goal = np.asarray(start), np.asarray(goal)
     delta = goal - start
     distance = np.linalg.norm(delta[:2])
@@ -19,7 +22,7 @@ def lower_bound(env, start, goal):
     offset = env.cylinders[:, :2] - start[:2]
     x, y = offset @ axis, offset @ [-axis[1], axis[0]]
     r = env.cylinders[:, 3] + CLEARANCE
-    # 舍弃远处的截线只会放宽约束。重合截线也只保留一条。
+    # Discarding distant diameters or keeping only one at each x can only relax the bound.
     ids = np.flatnonzero((x > 0) & (x < distance) & (abs(y) < r + 2.5))
     _, unique = np.unique(x[ids], return_index=True)
     ids = ids[unique]
@@ -41,7 +44,7 @@ def lower_bound(env, start, goal):
 def path_metrics(env, path, start, goal):
     p = path.points
     if not np.allclose(p[[0, -1]], [start, goal]) or any(env.is_outside(q) for q in p):
-        raise ValueError("路径端点或边界错误")
+        raise ValueError("Path endpoints do not match or a waypoint lies outside the flight volume.")
     edges = np.diff(p, axis=0)
     length = np.linalg.norm(edges, axis=1).sum()
     c = env.cylinders
@@ -52,12 +55,13 @@ def path_metrics(env, path, start, goal):
     gaps = np.linalg.norm(offset - u.clip(0, 1)[..., None] * d[:, None], axis=-1) - c[:, 3]
     gap = gaps.min(initial=np.inf)
     if gap <= CLEARANCE or abs(length - path.length) > 1e-9:
-        raise ValueError("路径碰撞或长度计算不符")
+        raise ValueError("Path violates clearance or its length differs from the reported value.")
     return dict(length_m=length, gap_m=gap, points=len(p), checks=path.checks,
                 expanded=path.expanded, passes=path.passes)
 
 
 def extrema(coeff):
+    """Return the endpoints and interior stationary points on [0, 1]."""
     roots = poly.polyroots(poly.polyder(coeff))
     inner = roots.real[(abs(roots.imag) < 1e-6) & (roots.real > 0) & (roots.real < 1)]
     return np.r_[0., inner, 1.]
@@ -68,11 +72,11 @@ def squared_norm(matrix):
 
 
 def trajectory_metrics(env, points, tr):
-    """在幂基下求根，检查端点和驻点。用曲线包围盒排除不可能最近的圆柱。"""
+    """Check clearance and derivative peaks at segment endpoints and polynomial extrema."""
     c = env.cylinders
     if (len(tr.controls) != len(points) - 1 or len(tr.durations) != len(tr.controls)
             or not np.all(tr.durations > 0)):
-        raise ValueError("轨迹段数或时长错误")
+        raise ValueError("Expected one segment with positive duration per waypoint pair.")
     gap = np.inf
     box = np.inf
     peaks = np.zeros(3)
@@ -87,6 +91,8 @@ def trajectory_metrics(env, points, tr):
             box = min(box, values.min(), size - values.max())
         offset = c[:, :2] - q[0, :2]
         gap = min(gap, (np.linalg.norm(offset, axis=1) - c[:, 3]).min(initial=np.inf))
+        # The control box bounds the curve. Only solve for roots if a cylinder
+        # could be closer than the smallest gap found so far.
         nearest = np.clip(c[:, :2], q[:, :2].min(axis=0), q[:, :2].max(axis=0))
         bound = np.linalg.norm(c[:, :2] - nearest, axis=1) - c[:, 3]
         for cx, cy, _, radius in c[bound < gap + 1e-10]:

@@ -1,4 +1,4 @@
-"""运行 python -m unittest，覆盖主场景及容易漏检的边界情况。"""
+"""Regression tests for the demo, tangent contact, vertical flight and wide detours."""
 import unittest
 
 import matplotlib

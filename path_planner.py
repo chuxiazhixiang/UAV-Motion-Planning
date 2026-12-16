@@ -1,4 +1,4 @@
-"""圆柱环境中的可见图 A*。长度在水平面内计算，最后恢复高度。"""
+"""Visibility graph search in the horizontal plane for full-height cylinders."""
 from dataclasses import dataclass
 import heapq
 import math
@@ -26,12 +26,13 @@ def gaps(points, centers, radii):
 
 
 def visible(start, ends, centers, radii):
-    """两端已在圆外，只需检验垂足落在线段内部的圆。"""
+    """Test segments whose endpoints already lie outside the inflated disks."""
     dx, dy = (ends - start).T[:, :, None]
     x, y = (centers - start).T
     square = dx * dx + dy * dy
     dot = dx * x + dy * y
     cross = dx * y - dy * x
+    # Only projections inside the segment can give a closer point than either end.
     hit = (dot > 0) & (dot < square) & (cross * cross <= square * radii**2)
     return ~np.any(hit, axis=1)
 
@@ -39,18 +40,19 @@ def visible(start, ends, centers, radii):
 def geometry(env, start, goal):
     ends = np.array([start, goal], dtype=float)
     if any(env.is_outside(p) for p in ends):
-        raise ValueError("起点或终点越界")
+        raise ValueError("Start or goal lies outside the flight volume.")
     if np.any(env.cylinders[:, 2] < env.env_height):
-        raise ValueError("平面搜索要求圆柱贯穿整个飞行高度")
+        raise ValueError("Planar search requires full-height cylinders.")
     centers, radii = env.cylinders[:, :2], env.cylinders[:, 3]
     slack = gaps(ends, centers, radii).min(initial=np.inf) - CLEARANCE
     if slack <= 0:
-        raise ValueError("端点净空不足")
-    # 留少量平滑余量。端点离障碍较近时，不额外排除原本可行的端点。
+        raise ValueError("Start or goal violates the clearance requirement.")
+    # Leave room for smoothing without excluding either endpoint.
     return ends, centers, radii + CLEARANCE + min(RESERVE, slack / 2)
 
 
 def lift(xy, ends):
+    """Distribute the altitude change at a constant slope along the planar path."""
     arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
     if arc[-1] == 0:
         return ends.copy(), float(np.linalg.norm(ends[1] - ends[0]))
@@ -61,7 +63,7 @@ def lift(xy, ends):
 
 
 def astar(nodes, centers, radii, budget=np.inf, neighbors=None):
-    """在连边前先检查代价，代价不可能改善的候选边无需做碰撞检测。"""
+    """Search from node 0 to node 1 with a planar length budget in meters."""
     h = np.linalg.norm(nodes - nodes[1], axis=1)
     cost = np.full(len(nodes), np.inf)
     cost[0] = 0.
@@ -86,6 +88,7 @@ def astar(nodes, centers, radii, budget=np.inf, neighbors=None):
             ids = neighbors[i]
             ids = ids[~closed[ids]]
         new = g + np.linalg.norm(nodes[ids] - nodes[i], axis=1)
+        # Skip visibility tests for edges that cannot improve a feasible route.
         useful = (new < cost[ids]) & (new + h[ids] <= budget)
         ids, new = ids[useful], new[useful]
         if not len(ids):
@@ -100,6 +103,7 @@ def astar(nodes, centers, radii, budget=np.inf, neighbors=None):
 
 
 def plan(env, start, goal, *, bounded=True, sides=SIDES):
+    """Find the shortest route on the sampled visibility graph and restore altitude."""
     ends, centers, radii = geometry(env, start, goal)
     s, g = ends[:, :2]
     if visible(s, g[None], centers, radii)[0]:
@@ -112,15 +116,18 @@ def plan(env, start, goal, *, bounded=True, sides=SIDES):
     along, across = abs(offsets @ axis), abs(offsets @ normal)
     angles = np.arange(sides) * (2 * np.pi / sides)
     directions = np.column_stack((np.cos(angles), np.sin(angles)))
-    # 采用外接多边形，确保连接相邻顶点时不切入膨胀圆。
+    # The disk radius is the polygon apothem. Offset the vertices slightly
+    # because an exactly tangent edge fails the strict clearance test.
     outer = radii / np.cos(np.pi / sides) + 1e-8
     size = np.asarray(env.space_size[:2])
     corners = np.array([[0, 0], [1, 0], [0, 1], [1, 1]]) * size
     checks, expanded = 1, 0
+    # Start with one disk diameter as the semi-minor axis. Double it twice
+    # for wider detours, then fall back to the full graph.
     widths = [2 * radii.max(), 4 * radii.max(), 8 * radii.max(), np.inf] if bounded else [np.inf]
     for attempt, width in enumerate(widths, 1):
         budget = math.hypot(distance, 2 * width) + 1e-10
-        # 椭圆的外接矩形再向外扩一个半径，就能覆盖所有相关圆心。
+        # A center outside the ellipse can still contribute a vertex or block an edge.
         near = (along <= budget / 2 + outer) & (across <= width + outer)
         c, r = centers[near], radii[near]
         rings = c[:, None, :] + outer[near, None, None] * directions
@@ -137,9 +144,9 @@ def plan(env, start, goal, *, bounded=True, sides=SIDES):
         if route is not None:
             points, length = lift(route, ends)
             return Path(points, length, expanded, checks, attempt)
-    raise RuntimeError("当前可见图中没有通路")
+    raise RuntimeError("No route connects the endpoints on this visibility graph.")
 
 
 def plan_path(env, start, goal):
-    """返回课程接口要求的 N×3 路径点数组。"""
+    """Return an N x 3 array of (x, y, z) waypoints in meters."""
     return plan(env, start, goal).points
