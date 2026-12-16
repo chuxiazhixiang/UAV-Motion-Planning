@@ -37,20 +37,22 @@ python main.py
 python -m unittest -v
 python experiments.py --demo --output results/demo
 python experiments.py
+python grid_study.py
 python visualize.py
 ```
 
-第二条命令只比较示例地图。第三条命令在同一地图上分别比较四种路径方法，再对椭圆搜索得到的同一组航点比较四种轨迹方法。全量实验含示例、人工柱列和三种密度各 30 个种子，完整可见图耗时较长。最后一条命令读取已存结果，不重新计时。
+第二条命令只比较示例地图。第三条命令在同一地图上分别比较四种路径方法，再对椭圆搜索得到的同一组航点比较四种轨迹方法。全量实验含示例、人工柱列和三种密度各 30 个种子，完整可见图耗时较长。第四条命令复用这些航点，把速率与时长网格从 5 × 8 逐步加密至 9 × 22、17 × 43。最后一条命令读取已存结果绘图。
 
 | 输出文件 | 内容 |
 | --- | --- |
 | `config.json`、`cases.csv` | 环境、种子、实验配置和端点不合法的原因 |
+| `grid_study.csv` | 三种网格的逐图联合代价与运动约束核验结果，cost_s 为通行时间加上 0.03 倍的加加速度平方积分 |
 | `timings.csv` | 每次规划计时，单位 ns。每种方法预热一次，轮换顺序测五次 |
 | `paths.csv`、`trajectories.csv` | 每个布局的独立复核指标与耗时中位数，耗时单位 ms |
 | `summary.csv` | 按方法和障碍物数量统计的均值、样本标准差和极值 |
 | `solutions.json`、`figures/` | 圆柱、路径、时长、控制点及复绘的 PDF 和 PNG |
 
-默认输出目录为 `results/`。可用 `python experiments.py --output out` 指定数据目录，再用 `python visualize.py --data out --output out/figures` 复绘。已有同名结果文件会更新。
+默认输出目录为 `results/`。可用 `python experiments.py --output out` 指定数据目录，再用 `python grid_study.py --data out` 复核离散精度、`python visualize.py --data out --output out/figures` 复绘。已有同名结果文件会更新。
 
 ## 对照结果
 
@@ -69,5 +71,7 @@ python visualize.py
 | 不约束净空的最小加加速度曲线 | 44 | 15.54 | 13.90 |
 | 仅优化时间 | 63 | 15.09 | 41.31 |
 | 联合优化时间与平滑性 | 63 | 15.26 | 31.74 |
+
+在相同的 63 组航点上，5 × 8、9 × 22、17 × 43 三种网格的平均联合代价分别为 18.4281、16.2146、15.8872 s。比较时权重均为 0.03 s⁶/m²。最细网格每段最多考察 12427 个组合，默认网格为 1782 个。
 
 轨迹统计包含未合格的对照轨迹。合格要求最小净空大于 0.20 m、曲线不越界、按序插值、首尾静止、速度和加速度连续，且速度、加速度和加加速度峰值分别不超过 2.5 m/s、2 m/s²、8 m/s³。规划时对折线剩余净空取一半作为附加余量，上限为 5 mm。模型只适用于本仿真的质点运动和等高静态圆柱。
