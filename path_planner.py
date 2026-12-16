@@ -1,192 +1,145 @@
-"""在贯穿飞行高度的圆柱之间搜索最短折线。"""
-
+"""圆柱环境中的可见图 A*。长度在水平面内计算，最后恢复高度。"""
 from dataclasses import dataclass
 import heapq
 import math
 
 import numpy as np
 
-
-@dataclass(frozen=True)
-class CylinderMap:
-    size: np.ndarray
-    centers: np.ndarray
-    radii: np.ndarray
-
-    @classmethod
-    def from_environment(cls, env):
-        size = np.asarray(env.space_size, dtype=float)
-        cylinders = np.asarray(env.cylinders, dtype=float).reshape(-1, 4)
-        if np.any(cylinders[:, 2] < size[2]):
-            raise ValueError("平面约化要求所有圆柱贯穿工作空间高度。")
-        return cls(size, cylinders[:, :2], cylinders[:, 3])
-
-    def segment_clearances(self, start, ends):
-        """将圆心投影到线段，批量求距实体圆柱面的净空。"""
-        vectors = np.atleast_2d(ends) - start
-        offsets = self.centers - start
-        dot = np.einsum("ij,kj->ik", vectors, offsets)
-        lengths_sq = np.einsum("ij,ij->i", vectors, vectors)
-        safe_denominator = np.where(lengths_sq > 0, lengths_sq, 1.0)
-        t = np.clip(dot / safe_denominator[:, None], 0.0, 1.0)
-        dx = offsets[:, 0] - t * vectors[:, None, 0]
-        dy = offsets[:, 1] - t * vectors[:, None, 1]
-        return np.hypot(dx, dy) - self.radii
-
-    def contains(self, points):
-        return np.all((points >= 0) & (points <= self.size))
-
-    def path_clearance(self, points):
-        """计算折线各段到实体柱面的最小距离。"""
-        xy = np.asarray(points, dtype=float)[:, :2]
-        if len(xy) == 1:
-            return float(self.segment_clearances(xy[0], xy[0]).min(initial=np.inf))
-        return min(
-            float(self.segment_clearances(a, b).min(initial=np.inf))
-            for a, b in zip(xy, xy[1:])
-        )
+CLEARANCE = 0.20
+RESERVE = 0.01
+SIDES = 16
 
 
 @dataclass
-class PathResult:
+class Path:
     points: np.ndarray
     length: float
-    clearance: float
-    vertices: int
     expanded: int
-    visibility_tests: int
-    searched_vertices: int = 0
-    searches: int = 0
+    checks: int
+    passes: int
 
 
-def _vertices(scene, start, goal, sides, clearance):
-    angles = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
-    unit_vectors = np.column_stack((np.cos(angles), np.sin(angles)))
-    # 取外接多边形顶点，避免同一圆周上相邻采样点的连线侵入膨胀圆。
-    ring_radius = (scene.radii + clearance) / np.cos(np.pi / sides) + 1e-9
-    rings = scene.centers[:, None, :] + ring_radius[:, None, None] * unit_vectors
-    x_max, y_max = scene.size[:2]
-    corners = np.array([[0.0, 0.0], [x_max, 0.0], [0.0, y_max], [x_max, y_max]])
-    candidates = np.vstack((rings.reshape(-1, 2), corners))
-    candidates = candidates[np.all((candidates >= 0.0) & (candidates <= scene.size[:2]), axis=1)]
-    dx = candidates[:, 0, None] - scene.centers[:, 0]
-    dy = candidates[:, 1, None] - scene.centers[:, 1]
-    free = candidates[np.all(dx * dx + dy * dy > (scene.radii + clearance)**2, axis=1)]
-    return np.vstack((start, goal, free))
+def gaps(points, centers, radii):
+    dx = points[:, 0, None] - centers[:, 0]
+    dy = points[:, 1, None] - centers[:, 1]
+    return np.sqrt(dx * dx + dy * dy) - radii
 
 
-def _search(scene, points, safety, heuristic):
-    count = len(points)
-    to_goal = np.linalg.norm(points - points[1], axis=1) if heuristic else np.zeros(count)
-    distances = np.full(count, np.inf)
-    distances[0] = 0.0
-    closed = np.zeros(count, dtype=bool)
-    predecessor = np.full(count, -1, dtype=int)
-    queue = [(float(to_goal[0]), 0.0, 0)]
-    expanded, tests = 0, 0
-    while queue:
-        _, cost, index = heapq.heappop(queue)
-        if closed[index]:
-            continue
-        if index == 1:
-            route = [index]
-            while route[-1] != 0:
-                route.append(int(predecessor[route[-1]]))
-            return points[route[::-1]], expanded, tests
-
-        closed[index] = True
-        expanded += 1
-        candidates = np.flatnonzero(~closed)
-        if index == 0:
-            candidates = candidates[candidates != 1]
-        next_costs = cost + np.linalg.norm(points[candidates] - points[index], axis=1)
-        # 仅对可能改写当前最短代价的边做连续碰撞检查。
-        improving = next_costs < distances[candidates]
-        indices, costs = candidates[improving], next_costs[improving]
-        if len(indices) == 0:
-            continue
-
-        tests += len(indices)
-        safe = np.all(scene.segment_clearances(points[index], points[indices]) > safety, axis=1)
-        indices, costs = indices[safe], costs[safe]
-        predecessor[indices], distances[indices] = index, costs
-        for node, distance in zip(indices, costs):
-            heapq.heappush(queue, (float(distance + to_goal[node]), float(distance), int(node)))
-    return None, expanded, tests
+def visible(start, ends, centers, radii):
+    """两端已在圆外，只需检验垂足落在线段内部的圆。"""
+    dx, dy = (ends - start).T[:, :, None]
+    x, y = (centers - start).T
+    square = dx * dx + dy * dy
+    dot = dx * x + dy * y
+    cross = dx * y - dy * x
+    hit = (dot > 0) & (dot < square) & (cross * cross <= square * radii**2)
+    return ~np.any(hit, axis=1)
 
 
-def _search_with_bound(scene, vertices, safety, heuristic, prune):
-    effort = []
-
-    def run(candidates, obstacles):
-        path, expanded, tests = _search(obstacles, candidates, safety, heuristic)
-        effort.append((len(candidates), expanded, tests))
-        return path
-
-    path = None
-    if heuristic and prune:
-        start, goal = vertices[:2]
-        direct = np.linalg.norm(goal - start)
-
-        def via(points):
-            return np.linalg.norm(points - start, axis=1) + np.linalg.norm(points - goal, axis=1)
-
-        lower = via(vertices)
-        # 椭圆是凸集。若膨胀圆与椭圆相交，圆心的距离和至多比预算多两个半径。
-        near = via(scene.centers) - 2 * (scene.radii + safety)
-
-        def search_ellipse(budget):
-            mask = near <= budget + 1e-9
-            local = CylinderMap(scene.size, scene.centers[mask], scene.radii[mask])
-            return run(vertices[lower <= budget + 1e-9], local)
-
-        radius = scene.radii.max() + safety
-        for width in (2.0 * radius, 4.0 * radius):
-            budget = math.hypot(direct, 2.0 * width)
-            path = search_ellipse(budget)
-            if path is None:
-                continue
-            length = float(np.linalg.norm(np.diff(path, axis=0), axis=1).sum())
-            # 若路线超出试探预算，用其可行上界覆盖全图中所有可能的更短路线。
-            if length > budget:
-                path = search_ellipse(length)
-            break
-    if path is None:
-        path = run(vertices, scene)
-    if path is None:
-        raise RuntimeError("当前可见图上没有连接起终点的通路。")
-    return path, effort
-
-
-def plan_path(scene, start, goal, *, sides=24, epsilon=0.20, reserve=0.02,
-              heuristic=True, prune=True):
-    """返回离散图最短路与抬升高度，prune=False 用完整图搜索。"""
-    if sides < 3 or not np.isfinite([epsilon, reserve]).all() or min(epsilon, reserve) < 0:
-        raise ValueError("每圈至少取三个采样点，净空参数必须有限且非负。")
-    a, b = np.asarray(start, dtype=float), np.asarray(goal, dtype=float)
-    if a.shape != (3,) or b.shape != (3,) or not scene.contains(np.stack((a, b))):
-        raise ValueError("起点和终点应为工作空间内的三维坐标。")
-    endpoints = np.stack((a[:2], b[:2]))
-    gaps = np.linalg.norm(endpoints[:, None] - scene.centers, axis=2) - scene.radii
-    slack = gaps.min(initial=np.inf) - epsilon
+def geometry(env, start, goal):
+    ends = np.array([start, goal], dtype=float)
+    if any(env.is_outside(p) for p in ends):
+        raise ValueError("起点或终点越界")
+    if np.any(env.cylinders[:, 2] < env.env_height):
+        raise ValueError("平面搜索要求圆柱贯穿整个飞行高度")
+    centers, radii = env.cylinders[:, :2], env.cylinders[:, 3]
+    slack = gaps(ends, centers, radii).min(initial=np.inf) - CLEARANCE
     if slack <= 0:
-        raise ValueError("起点或终点不满足规划净空。")
-    # 折线为后续平滑留出余量。端点空间不足时减小余量，轨迹净空要求不变。
-    safety = epsilon + min(reserve, 0.75 * slack)
+        raise ValueError("端点净空不足")
+    # 留少量平滑余量。端点离障碍较近时，不额外排除原本可行的端点。
+    return ends, centers, radii + CLEARANCE + min(RESERVE, slack / 2)
 
-    direct_clearance = float(scene.segment_clearances(a[:2], b[:2]).min(initial=np.inf))
-    if direct_clearance > safety:
-        path = np.vstack((a, b)) if np.any(a != b) else a[None, :]
-        return PathResult(path, float(np.linalg.norm(b - a)), direct_clearance, len(path), 0, 1, 0, 0)
 
-    vertices = _vertices(scene, a[:2], b[:2], sides, safety)
-    xy, effort = _search_with_bound(scene, vertices, safety, heuristic, prune)
-    arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
-    altitude = a[2] + (b[2] - a[2]) * arc / arc[-1]
-    path = np.column_stack((xy, altitude))
-    path[[0, -1]] = np.stack((a, b))
-    return PathResult(
-        path, math.hypot(arc[-1], b[2] - a[2]), scene.path_clearance(path),
-        len(vertices), sum(row[1] for row in effort), 1 + sum(row[2] for row in effort),
-        max(row[0] for row in effort), len(effort),
-    )
+def lift(xy, ends):
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+    if arc[-1] == 0:
+        return ends.copy(), float(np.linalg.norm(ends[1] - ends[0]))
+    dz = ends[1, 2] - ends[0, 2]
+    points = np.column_stack((xy, ends[0, 2] + arc / arc[-1] * dz))
+    points[[0, -1]] = ends
+    return points, math.hypot(arc[-1], dz)
+
+
+def astar(nodes, centers, radii, budget=np.inf, neighbors=None):
+    """在连边前先检查代价，代价不可能改善的候选边无需做碰撞检测。"""
+    h = np.linalg.norm(nodes - nodes[1], axis=1)
+    cost = np.full(len(nodes), np.inf)
+    cost[0] = 0.
+    closed = np.zeros(len(nodes), dtype=bool)
+    parent = np.full(len(nodes), -1)
+    queue = [(h[0], 0., 0)]
+    expanded = checks = 0
+    while queue:
+        _, g, i = heapq.heappop(queue)
+        if closed[i]:
+            continue
+        if i == 1:
+            path = [i]
+            while path[-1]:
+                path.append(parent[path[-1]])
+            return nodes[path[::-1]], expanded, checks
+        closed[i] = True
+        expanded += 1
+        if neighbors is None:
+            ids = np.flatnonzero(~closed)
+        else:
+            ids = neighbors[i]
+            ids = ids[~closed[ids]]
+        new = g + np.linalg.norm(nodes[ids] - nodes[i], axis=1)
+        useful = (new < cost[ids]) & (new + h[ids] <= budget)
+        ids, new = ids[useful], new[useful]
+        if not len(ids):
+            continue
+        checks += len(ids)
+        safe = visible(nodes[i], nodes[ids], centers, radii)
+        ids, new = ids[safe], new[safe]
+        parent[ids], cost[ids] = i, new
+        for j, length in zip(ids, new):
+            heapq.heappush(queue, (length + h[j], length, j))
+    return None, expanded, checks
+
+
+def plan(env, start, goal, *, bounded=True, sides=SIDES):
+    ends, centers, radii = geometry(env, start, goal)
+    s, g = ends[:, :2]
+    if visible(s, g[None], centers, radii)[0]:
+        return Path(ends, float(np.linalg.norm(ends[1] - ends[0])), 0, 1, 0)
+    delta = g - s
+    distance = np.linalg.norm(delta)
+    axis = delta / distance
+    normal = np.array([-axis[1], axis[0]])
+    offsets = centers - (s + g) / 2
+    along, across = abs(offsets @ axis), abs(offsets @ normal)
+    angles = np.arange(sides) * (2 * np.pi / sides)
+    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    # 采用外接多边形，确保连接相邻顶点时不切入膨胀圆。
+    outer = radii / np.cos(np.pi / sides) + 1e-8
+    size = np.asarray(env.space_size[:2])
+    corners = np.array([[0, 0], [1, 0], [0, 1], [1, 1]]) * size
+    checks, expanded = 1, 0
+    widths = [2 * radii.max(), 4 * radii.max(), 8 * radii.max(), np.inf] if bounded else [np.inf]
+    for attempt, width in enumerate(widths, 1):
+        budget = math.hypot(distance, 2 * width) + 1e-10
+        # 椭圆的外接矩形再向外扩一个半径，就能覆盖所有相关圆心。
+        near = (along <= budget / 2 + outer) & (across <= width + outer)
+        c, r = centers[near], radii[near]
+        rings = c[:, None, :] + outer[near, None, None] * directions
+        points = np.vstack((rings.reshape(-1, 2), corners))
+        inside = ((points >= 0) & (points <= size)).all(axis=1)
+        if np.isfinite(budget):
+            via = np.linalg.norm(points - s, axis=1) + np.linalg.norm(points - g, axis=1)
+            inside &= via <= budget
+        points = points[inside]
+        free = points[(gaps(points, c, r) > 0).all(axis=1)]
+        route, n, m = astar(np.vstack((s, g, free)), c, r, budget)
+        expanded += n
+        checks += m
+        if route is not None:
+            points, length = lift(route, ends)
+            return Path(points, length, expanded, checks, attempt)
+    raise RuntimeError("当前可见图中没有通路")
+
+
+def plan_path(env, start, goal):
+    """返回课程接口要求的 N×3 路径点数组。"""
+    return plan(env, start, goal).points

@@ -8,6 +8,7 @@ class FlightEnvironment:
     env_width, env_length, env_height = space_size
 
     def __init__(self, obs_num):
+        self._obs_num = obs_num
         self.cylinders = self.generate_random_cylinders(
             self.space_size, obs_num, 0.1, 0.3, 5.0, 5.0
         )
@@ -47,13 +48,13 @@ class FlightEnvironment:
         return bool(np.any((0 <= z) & (z <= cylinders[:, 2]) & (gaps <= cylinders[:, 3] + epsilon)))
 
     def set_axes_equal(self, axis):
-        axis.set_box_aspect(self.space_size)
+        axis.set_box_aspect(self.space_size, zoom=1.09)
 
     def plot_cylinders(self, path=None, *, show=True):
         import matplotlib.pyplot as plt
         from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-        fig, ax = plt.subplots(figsize=(7.2, 4.7), subplot_kw={"projection": "3d"})
+        fig, ax = plt.subplots(figsize=(6.3, 4.8), subplot_kw=dict(projection='3d', computed_zorder=False))
         theta = np.linspace(0.0, 2.0 * np.pi, 33)
         unit_ring = np.column_stack((np.cos(theta), np.sin(theta)))
         for x, y, height, radius in self.cylinders:
@@ -61,22 +62,35 @@ class FlightEnvironment:
             roof = np.column_stack((ring, np.full(len(ring), height)))
             ax.plot_surface(np.tile(ring[:, 0], (2, 1)), np.tile(ring[:, 1], (2, 1)),
                             np.vstack((np.zeros(len(ring)), roof[:, 2])),
-                            color="#73a9bf", alpha=0.30, linewidth=0, shade=False)
-            ax.add_collection3d(Poly3DCollection([roof], facecolor="#598398", alpha=0.35))
+                            color="#5890ad", alpha=.24, linewidth=0, shade=False, zorder=1)
+            ax.add_collection3d(Poly3DCollection([roof], facecolor="#5b8ca4", alpha=.46, zorder=1))
 
         if path is not None:
             points = np.asarray(path)
-            ax.plot(*points.T, color="#b64036", linewidth=2.5, label="Collision-free path")
-            ax.scatter(*points[1:-1].T, s=16, color="#b64036", depthshade=False)
-            ax.scatter(*points[0], color="#0f675f", s=30, marker="o", label="Start", depthshade=False)
-            ax.scatter(*points[-1], color="#23304b", s=45, marker="*", label="Goal", depthshade=False)
-            ax.legend(loc="upper left", frameon=False, fontsize=9)
+            ax.plot(*points.T, color="white", linewidth=4, zorder=2)
+            ax.plot(*points.T, color="#bd4427", linewidth=2.4, label="Planned path", zorder=3)
+            ax.scatter(*points[1:-1].T, s=20, color="#bd4427", edgecolor="white",
+                       depthshade=False, linewidth=.7, zorder=4)
+            ax.scatter(*points[0], color="#007568", s=62, label="Start", edgecolor="white",
+                       depthshade=False, zorder=5)
+            ax.scatter(*points[-1], color="#212e4a", s=165, marker="*", label="Goal",
+                       edgecolor="white", linewidth=.6, depthshade=False, zorder=5)
+            ax.legend(loc="upper center", bbox_to_anchor=(.5, 1.07), frameon=False,
+                      fontsize=12.5, ncols=3, handlelength=1.5, columnspacing=1.4)
+        ticks = np.arange(0, 21, 5)
         ax.set(xlim=(0, self.env_width), ylim=(0, self.env_length), zlim=(0, self.env_height),
-               xlabel="x (m)", ylabel="y (m)", zlabel="z (m)",
-               xticks=np.arange(0, self.env_width + 1, 5), yticks=np.arange(0, self.env_length + 1, 5))
+               xlabel="x (m)", ylabel="y (m)", xticks=ticks, yticks=ticks,
+               zticks=[0, 2.5, 5])
+        for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
+            axis.set_pane_color((.975, .983, .992, 1.))
+        ax.tick_params(pad=1, labelsize=12)
+        ax.xaxis.label.set_size(13)
+        ax.yaxis.label.set_size(13)
         self.set_axes_equal(ax)
-        ax.view_init(elev=27, azim=-63)
-        fig.subplots_adjust(left=0.04, bottom=0.02, right=0.95, top=0.97)
+        ax.view_init(elev=34, azim=-58)
+        ax.set_proj_type("ortho")
+        ax.text2D(1.22, .57, "z (m)", rotation=90, fontsize=13, va="center", transform=ax.transAxes)
+        fig.subplots_adjust(left=0., bottom=.02, right=1., top=.94)
         if show:
             plt.show()
         return fig, ax

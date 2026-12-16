@@ -1,5 +1,4 @@
 .venv/
 __pycache__/
-.mplconfig/
 results/
-.minco_experiment/
+*.pyc

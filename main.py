@@ -1,67 +1,66 @@
-"""课程环境的路径与轨迹规划入口。"""
-
+"""课程演示。运行后同时显示三维路径与三轴位置曲线。"""
 import argparse
 from pathlib import Path
 
 import matplotlib
 import numpy as np
 
-from path_planner import CylinderMap, plan_path
-from trajectory_generator import generate_trajectory
+from flight_environment import FlightEnvironment
+from path_planner import plan_path
+from trajectory_planner import plan_trajectory
 
-SEED = 42
-START = (1, 2, 0)
-GOAL = (18, 18, 3)
-OBSTACLES = 50
+SEED, OBSTACLES = 42, 100
+START, GOAL = (1, 2, 0), (18, 18, 3)
 
 
-def course_environment(seed=SEED):
-    from flight_environment import FlightEnvironment
-
+def course_environment(count=OBSTACLES, seed=SEED):
     np.random.seed(seed)
-    return FlightEnvironment(OBSTACLES)
+    return FlightEnvironment(count)
 
 
-def result_figures(env, points, trajectory):
+def result_figures(env, points, tr):
     import matplotlib.pyplot as plt
 
-    path_figure, _ = env.plot_cylinders(points, show=False)
-    times = trajectory.sample_times()
-    positions = trajectory.evaluate(times)
-    trajectory_figure, axes = plt.subplots(3, 1, figsize=(7.2, 5.2), sharex=True,
-                                           layout="constrained")
-    for coordinate, ax, samples, knots in zip("xyz", axes, positions.T, points.T):
-        ax.plot(times, samples, color="#0f675f", linewidth=1.9, label="Quintic trajectory")
-        ax.scatter(trajectory.knot_times, knots, color="#b64036", s=17, zorder=3, label="Waypoints")
-        ax.set_ylabel(f"{coordinate} (m)")
-        ax.grid(alpha=0.2)
-    axes[0].legend(loc="upper left", frameon=False, ncols=2, fontsize=9)
+    scene, _ = env.plot_cylinders(points, show=False)
+    times, xyz = tr.sample()
+    fig, axes = plt.subplots(3, 1, figsize=(6.4, 4.8), sharex=True, layout="constrained")
+    for name, ax, values, knots in zip("xyz", axes, xyz.T, points.T):
+        ax.plot(times, values, color="#08766e", linewidth=2.2, label="Quintic trajectory")
+        ax.scatter(tr.times, knots, facecolor="#fff6ec", edgecolor="#c84927",
+                   linewidth=1.6, s=30, zorder=3, label="Waypoints")
+        ax.set_ylabel(f"{name} (m)")
+        ax.grid(color="#dbe3e7", linewidth=.65)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.margins(y=.12, x=.025)
+    axes[0].legend(loc="upper left", frameon=False, ncols=2, fontsize=11.5, handlelength=1.55, columnspacing=1.3)
     axes[-1].set_xlabel("Time (s)")
-    return path_figure, trajectory_figure
+    return scene, fig
 
 
-def main(argv=None):
+def save_figure(fig, directory, name):
+    directory.mkdir(exist_ok=True, parents=True)
+    for ext in ("pdf", "png"):
+        fig.savefig(directory / f"{name}.{ext}", dpi=360, bbox_inches="tight", pad_inches=.07)
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--no-show", action="store_true", help="save both figures instead of opening windows")
-    args = parser.parse_args(argv)
+    parser.add_argument("--no-show", action="store_true", help="无显示器时将两张图保存到 results")
+    args = parser.parse_args()
     if args.no_show:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     env = course_environment()
-    scene = CylinderMap.from_environment(env)
-    path = plan_path(scene, START, GOAL)
-    trajectory = generate_trajectory(scene, path.points)
-    figures = result_figures(env, path.points, trajectory)
-    print(f"Length: {path.length:.6f} m  |  Waypoints: {len(path.points)}  "
-          f"|  Duration: {trajectory.knot_times[-1]:.6f} s")
-
+    points = plan_path(env, START, GOAL)
+    trajectory = plan_trajectory(env, points)
+    figures = result_figures(env, points, trajectory)
+    length = np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
+    print(f"Path: {length:.6f} m   Waypoints: {len(points)}   Duration: {trajectory.times[-1]:.6f} s")
     if args.no_show:
-        output = Path(__file__).resolve().parent / "results"
-        output.mkdir(exist_ok=True)
-        for figure, filename in zip(figures, ("path.png", "trajectory.png")):
-            figure.savefig(output / filename, dpi=180)
-            plt.close(figure)
+        for fig, name in zip(figures, ("path", "trajectory")):
+            save_figure(fig, Path("results"), name)
+            plt.close(fig)
     else:
         plt.show()
 
